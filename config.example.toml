@@ -146,4 +146,5 @@ spike_min = 40              # 并发激增告警的绝对下限
 ips = []          # CIDR，如 ["203.0.113.0/24"]
 users = []
 paths = []        # glob，如 ["/var/lib/*/tmp/*"]
-processes = []
+processes = []    # 进程名/路径 glob，如 ["xray", "/opt/frp/*"]：命中进程的出站通信（含恶意 IP 黑名单）、
+                  # 行为画像、挖矿检测均跳过；命令行 --allow-process / --allow-pid 可临时追加同类条目

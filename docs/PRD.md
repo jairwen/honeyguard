@@ -190,7 +190,9 @@
 
 **ALR-06 白名单**
 - 维度：来源/目的 IP（支持 CIDR）、SSH 用户、文件路径（glob）、进程名/路径（glob）。
+- 进程维度除配置 `whitelist.processes` 外，可由命令行追加：`--allow-process <名|路径>`（与配置同义）与 `--allow-pid <PID>`（按 pid，启动时快照启动时刻，pid 被复用不误放行，进程重启即失效）。
 - 命中白名单的事件不产生告警，但仍在本地事件日志中记录。
+- 进程白名单覆盖出站检测（含恶意 IP 黑名单与长连接规则）、行为画像与挖矿检测；归属进程查不明的连接不因进程白名单放行。
 
 **ALR-08 心跳（P1）**
 - 可开关，默认关。开启后每 24h 推送一条 `info`：Agent 存活、运行时长、过去 24h 事件计数。用于反向发现"Agent 被杀死/机器失联"。
@@ -217,6 +219,7 @@ CLI 设计（clap）：
 
 ```
 honeyguard run           # 前台运行（调试用；生产由 systemd 以 honeyguard.service 拉起）
+honeyguard run --allow-process <名|路径> [--allow-pid <PID>]   # 追加放行本地进程（可重复）：其通信不做任何检查，见 ALR-06
 honeyguard once          # 跑一轮全量检测立即退出（调试/验证用）
 honeyguard test-alert    # 向已配置的 Webhook 发送三级测试告警
 honeyguard baseline update [--force]   # 重建文件/端口基线（P1）

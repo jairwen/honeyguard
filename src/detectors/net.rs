@@ -6,6 +6,8 @@
 //! 含学习期与广泛连接型——时不触发，交由行为基线判定；无法归属进程的连接仍告警；
 //! honeyguard 自身的 socket 同样不触发该启发规则，见 [`SelfIdentity`]）。
 //! 对端为回环地址的连接是本机 IPC（应用 ↔ mongod/redis 等），不属于出站，整体不在范围。
+//! 归属进程命中进程白名单（配置 whitelist.processes、命令行 --allow-process / --allow-pid）的连接
+//! 在所有规则之前整体跳过，恶意 IP 黑名单也不例外——白名单的语义就是“不检查”，与 IP 白名单一致。
 //! 告警正文附带 socket 归属进程（通过 `/proc/[pid]/fd` 的 socket inode 反查，尽力而为）。
 
 use crate::alert::{Alert, Level};
@@ -123,6 +125,8 @@ pub async fn run(
     let me = SelfIdentity::current();
     // remote → 连续出现周期数 + 是否已告警（断开后重连可再次告警）
     let mut sustained: HashMap<SocketAddr, (u32, bool)> = HashMap::new();
+    // 已提示过“已退出”的放行 pid（每个只提示一次）
+    let mut exited_pids: HashSet<i32> = HashSet::new();
     tracing::info!(
         interval_sec = cfg.interval_sec,
         blocklist_nets = blocklist.len(),
@@ -155,6 +159,16 @@ pub async fn run(
             }
         }
 
+        // 进程白名单与行为基线联动都要知道 socket 归属进程：每轮只遍历一次 /proc 建立映射
+        // （两者都用不上时不建，省去无谓开销）。
+        let owners = (whitelist.has_processes() || store.is_some()).then(build_inode_map);
+        // --allow-pid 的进程退出（或 pid 被复用）后放行自然失效：各提示一次，免得误以为仍在生效
+        for pid in whitelist.exited_pids() {
+            if exited_pids.insert(pid) {
+                tracing::warn!(pid, "--allow-pid 指定的进程已退出，不再放行");
+            }
+        }
+
         let mut seen: HashSet<SocketAddr> = HashSet::new();
         for entry in &entries {
             let remote = entry.remote;
@@ -163,6 +177,15 @@ pub async fn run(
             }
             let rip = remote.ip();
             if whitelist.allows_ip(rip) {
+                continue;
+            }
+            let owner = owners.as_ref().and_then(|m| m.get(&entry.inode));
+            if owner_whitelisted(&whitelist, owner) {
+                // 放行进程不占用去重名额：同一 remote 若还有其他进程的连接，仍按后者检查
+                seen.remove(&remote);
+                if let Some((pid, comm, exe)) = owner {
+                    tracing::debug!(remote = %remote, pid, comm, exe, "outbound：归属进程命中进程白名单，跳过检查");
+                }
                 continue;
             }
             if blocklist.iter().any(|net| net.contains(&rip)) {
@@ -183,12 +206,10 @@ pub async fn run(
             // honeyguard 自身的 socket 不入画像（见 SelfIdentity），在此直接免除。
             // 无行为基线（无存储）或无法归属进程的连接仍按原规则告警。
             let exempt = store.as_ref().is_some_and(|store| {
-                find_socket_owner(entry.inode)
-                    .map(|(pid, _, _, exe)| {
-                        me.matches(pid, &exe)
-                            || (!exe.is_empty() && store.behavior_proc_known(&exe).unwrap_or(false))
-                    })
-                    .unwrap_or(false)
+                owner.is_some_and(|(pid, _, exe)| {
+                    me.matches(*pid, exe)
+                        || (!exe.is_empty() && store.behavior_proc_known(exe).unwrap_or(false))
+                })
             });
             if should_alert_sustained(*cycles, *alerted, remote.port(), exempt) {
                 *alerted = true;
@@ -210,6 +231,19 @@ pub async fn run(
 /// `exempt`：连接归属进程不受本启发规则约束——已被行为画像跟踪（DET-09 域）或为 honeyguard 自身。
 pub(crate) fn should_alert_sustained(cycles: u32, alerted: bool, port: u16, exempt: bool) -> bool {
     cycles >= SUSTAINED_CYCLES && !alerted && !COMMON_PORTS.contains(&port) && !exempt
+}
+
+/// socket 归属进程是否命中进程白名单（纯函数）：名/路径命中（配置 `whitelist.processes`
+/// 与 `--allow-process`）或 pid 命中（`--allow-pid`）。归属不明（None）永不放行。
+pub(crate) fn owner_whitelisted(
+    whitelist: &Whitelist,
+    owner: Option<&(i32, String, String)>,
+) -> bool {
+    owner.is_some_and(|(pid, comm, exe)| {
+        whitelist.allows_process(comm)
+            || whitelist.allows_process(exe)
+            || whitelist.allows_pid(*pid)
+    })
 }
 
 fn build_alert(level: Level, title: &str, reason: &str, entry: &ConnEntry) -> Alert {
@@ -487,6 +521,42 @@ mod tests {
         );
         // 行为基线已跟踪该进程（学习期/已知关系/广泛连接型）或为 honeyguard 自身：去噪，不再告警
         assert!(!should_alert_sustained(SUSTAINED_CYCLES, false, 8080, true));
+    }
+
+    #[test]
+    fn owner_whitelisted_by_name_or_path() {
+        let mut wl = Whitelist::default();
+        wl.add_processes(["xray", "/opt/frp/*"]).unwrap();
+        let owner = |comm: &str, exe: &str| (4242, comm.to_string(), exe.to_string());
+        assert!(
+            owner_whitelisted(&wl, Some(&owner("xray", "/usr/local/bin/xray-v2"))),
+            "进程名命中"
+        );
+        assert!(
+            owner_whitelisted(&wl, Some(&owner("frpc", "/opt/frp/frpc"))),
+            "exe 路径 glob 命中"
+        );
+        assert!(!owner_whitelisted(
+            &wl,
+            Some(&owner("curl", "/usr/bin/curl"))
+        ));
+        assert!(!owner_whitelisted(&wl, None), "归属不明永不放行");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn owner_whitelisted_by_pid() {
+        let me = std::process::id();
+        let mut wl = Whitelist::default();
+        wl.add_pids(&[me]).unwrap();
+        assert!(owner_whitelisted(
+            &wl,
+            Some(&(me as i32, "any".into(), "/any".into()))
+        ));
+        assert!(!owner_whitelisted(
+            &wl,
+            Some(&(me as i32 + 1, "any".into(), "/any".into()))
+        ));
     }
 
     #[test]

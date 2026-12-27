@@ -22,7 +22,7 @@ use crate::alert::{Alert, Level};
 use crate::config::BehaviorCfg;
 use crate::detectors::net::{
     SelfIdentity, TCP_ESTABLISHED, UDP_CONNECTED, build_inode_map, is_outbound_candidate,
-    parse_proc_net,
+    owner_whitelisted, parse_proc_net,
 };
 use crate::notify::Notifier;
 use crate::store::{BehaviorProc, Store};
@@ -66,7 +66,7 @@ pub async fn run(
                 return Ok(());
             }
         }
-        let inputs = collect(&me);
+        let inputs = collect(&me, &whitelist);
         let now = chrono::Utc::now().timestamp();
         if let Err(err) = process_scan(&inputs, &cfg, &whitelist, &notifier, &store, now).await {
             tracing::warn!(error = %err, "behavior 扫描出错");
@@ -249,8 +249,9 @@ pub async fn process_scan(
     Ok(alerts)
 }
 
-/// 从 /proc 采集当前出站连接并按进程聚合（TCP ESTABLISHED + UDP 已连接，排除回环与自身）。
-fn collect(me: &SelfIdentity) -> Vec<ScanInput> {
+/// 从 /proc 采集当前出站连接并按进程聚合（TCP ESTABLISHED + UDP 已连接，排除回环、自身
+/// 与进程白名单——配置 `whitelist.processes` 及命令行 `--allow-process` / `--allow-pid`）。
+fn collect(me: &SelfIdentity, whitelist: &Whitelist) -> Vec<ScanInput> {
     let inode_map = build_inode_map();
     let mut by_exe: HashMap<String, ScanInput> = HashMap::new();
     for (file, ipv6, tcp) in [
@@ -267,11 +268,15 @@ fn collect(me: &SelfIdentity) -> Vec<ScanInput> {
             if !is_outbound_candidate(&entry, wanted) {
                 continue;
             }
-            let Some((pid, comm, exe)) = inode_map.get(&entry.inode) else {
+            let Some(owner) = inode_map.get(&entry.inode) else {
                 continue; // 归属不明的连接交给 outbound 检测器
             };
+            let (pid, comm, exe) = owner;
             if exe.is_empty() || me.matches(*pid, exe) {
                 continue;
+            }
+            if owner_whitelisted(whitelist, Some(owner)) {
+                continue; // 放行进程的连接不入画像、不告警；同一 exe 的其他 pid 照常观测
             }
             let input = by_exe.entry(exe.clone()).or_insert_with(|| ScanInput {
                 exe: exe.clone(),

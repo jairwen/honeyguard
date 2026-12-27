@@ -31,6 +31,21 @@ struct Cli {
     #[arg(short, long, global = true, action = ArgAction::Count)]
     verbose: u8,
 
+    /// 额外放行本地进程：进程名或可执行文件完整路径，支持首尾 *（如 xray、/usr/local/bin/frpc），可重复。
+    /// 该进程的出站通信不做任何检查（含恶意 IP 黑名单），也不进入行为画像；等价于追加到 whitelist.processes
+    #[arg(long = "allow-process", global = true, value_name = "NAME|PATH")]
+    allow_process: Vec<String>,
+
+    /// 按 pid 放行本地进程，可重复；放行范围同 --allow-process。
+    /// 进程重启后 pid 变化即失效；以启动时刻校验，pid 被复用不会误放行
+    #[arg(
+        long = "allow-pid",
+        global = true,
+        value_name = "PID",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    allow_pid: Vec<u32>,
+
     #[command(subcommand)]
     command: Command,
 }
@@ -125,7 +140,19 @@ fn load_config(path: &Option<PathBuf>) -> Result<Config> {
 
 async fn cmd_run(cli: &Cli) -> Result<()> {
     let cfg = load_config(&cli.config)?;
-    let whitelist = Arc::new(Whitelist::from_cfg(&cfg.whitelist)?);
+    let mut whitelist = Whitelist::from_cfg(&cfg.whitelist)?;
+    // 命令行追加的进程白名单（--allow-process / --allow-pid），与配置 whitelist.processes 同义；
+    // pid 在此快照启动时刻，进程不存在直接失败
+    whitelist.add_processes(&cli.allow_process)?;
+    whitelist.add_pids(&cli.allow_pid)?;
+    if !cli.allow_process.is_empty() || !cli.allow_pid.is_empty() {
+        tracing::info!(
+            processes = ?cli.allow_process,
+            pids = ?cli.allow_pid,
+            "已追加命令行进程白名单"
+        );
+    }
+    let whitelist = Arc::new(whitelist);
     let store = match honeyguard::store::Store::open_default() {
         Ok(store) => {
             tracing::info!(db = honeyguard::store::DEFAULT_DB_PATH, "状态数据库已打开");
@@ -636,6 +663,18 @@ fn cmd_once(cli: &Cli) -> Result<()> {
         "  process         : enabled={} interval={}s cpu>={}% lasting={}s",
         d.process.enabled, d.process.interval_sec, d.process.cpu_threshold, d.process.duration_sec
     );
+    if !cli.allow_process.is_empty() || !cli.allow_pid.is_empty() {
+        // 与 run 同一口径校验并规整，打印的就是实际会生效的条目
+        let processes = cli
+            .allow_process
+            .iter()
+            .map(|p| honeyguard::whitelist::cli_process_entry(p))
+            .collect::<Result<Vec<_>>>()?;
+        println!(
+            "  额外放行进程    : 名/路径 {processes:?}，pid {:?}（run 生效；pid 存在性在 run 启动时校验）",
+            cli.allow_pid
+        );
+    }
     Ok(())
 }
 

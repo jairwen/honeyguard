@@ -43,6 +43,8 @@ pub struct StatSample {
     pub utime: u64,
     pub stime: u64,
     pub ppid: i32,
+    /// 启动时刻（开机以来的 tick 数）：pid 复用的判别依据，见 `whitelist::PidIdentity`。
+    pub starttime: u64,
 }
 
 /// 解析 /proc/[pid]/stat（comm 可含空格与括号，按最后一个 ')' 切分）。
@@ -50,13 +52,14 @@ pub fn parse_stat(content: &str) -> Option<StatSample> {
     let open = content.find('(')?;
     let close = content.rfind(')')?;
     let comm = content[open + 1..close].to_string();
-    // ')' 之后从第 3 字段（state）开始：ppid=idx1, utime=idx11, stime=idx12
+    // ')' 之后从第 3 字段（state）开始：ppid=idx1, utime=idx11, stime=idx12, starttime=idx19
     let fields: Vec<&str> = content[close + 1..].split_whitespace().collect();
     Some(StatSample {
         comm,
         ppid: fields.get(1)?.parse().ok()?,
         utime: fields.get(11)?.parse().ok()?,
         stime: fields.get(12)?.parse().ok()?,
+        starttime: fields.get(19)?.parse().ok()?,
     })
 }
 
@@ -128,6 +131,7 @@ pub async fn run(
                 let cmdline = read_cmdline(*pid);
                 if whitelist.allows_process(comm)
                     || exe.as_deref().is_some_and(|e| whitelist.allows_process(e))
+                    || whitelist.allows_pid(*pid)
                 {
                     tracing::debug!(pid, comm, "高 CPU 进程命中白名单，跳过");
                     continue;
@@ -235,6 +239,7 @@ mod tests {
         assert_eq!(stat.utime, 56000);
         assert_eq!(stat.stime, 7800);
         assert_eq!(stat.ppid, 1200);
+        assert_eq!(stat.starttime, 98765);
     }
 
     #[test]
@@ -244,6 +249,7 @@ mod tests {
         assert_eq!(stat.comm, "sshd");
         assert_eq!(stat.utime, 10);
         assert_eq!(stat.stime, 5);
+        assert_eq!(stat.starttime, 55555);
     }
 
     #[test]

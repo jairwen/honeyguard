@@ -11,7 +11,7 @@
 | 告警分级 info / warning / critical | ✅ |
 | 聚合窗口 + 静默期 + 令牌桶限流（防告警轰炸，critical 不受限） | ✅ |
 | Webhook 预置模板（钉钉含加签、飞书、企业微信、Slack）+ 自定义模板 | ✅ |
-| 白名单（IP/CIDR、用户、进程前缀） | ✅ |
+| 白名单（IP/CIDR、用户、进程名/路径；命令行 `--allow-process` / `--allow-pid` 按进程放行，放行进程的通信不做任何检查） | ✅ |
 | DET-01 SSH 暴力破解检测（journald / auth.log 双日志源） | ✅ |
 | 响应动作：达到爆破阈值自动封禁来源 IP（iptables/nftables 自动检测，专用链隔离；持久化 + 到期自动解封 + 内网防误封；`bans` / `ban` / `unban` 命令管理） | ✅ |
 | DET-02 SSH 登录成功通知（all / new_ip 模式，已见 IP 持久化） | ✅ |
@@ -69,6 +69,16 @@ journalctl -u honeyguard -f            # 3. 观察日志
 **启动/重启上报**：honeyguard 每次启动都会推送一条通知，不受 `min_level` 影响：区分首次启动、服务重启、机器重启（boot_id 变化）与「上次运行未正常退出后被拉起」（后者为 warning），并写出版本变化（如 `版本 v0.3.3（上次运行 v0.3.2）`）和离线期间积压的告警数。正常重启始终逐条上报；崩溃循环（异常退出后被反复拉起）时 5 分钟内只推送第一条，其余只计数并并入下一条上报，不刷屏。
 
 **自动封禁（SSH 爆破响应）**：在 `[detector.ssh_bruteforce.ban]` 里 `enabled = true` 即启用——`window_sec` 内同一 IP 认证失败达到 `max_failures` 次时，除 critical 告警外自动把该 IP 写入防火墙（默认封 1 小时，`duration_sec` 可改，0 为永久）。规则放在 `HONEYGUARD` 专用链 / `honeyguard` 专用表，不与 ufw/firewalld 等已有配置冲突；封禁记录持久化，机器重启后自动恢复未到期封禁。回环/内网地址默认拒绝封禁（`allow_private` 可放开），建议先把自己的常用 IP 加进 `whitelist.ips` 防锁门。管理命令：`honeyguard bans`（列表对账）、`honeyguard unban <IP>`（应急解封，误伤自救）、`honeyguard ban <IP>`（手动封禁）。
+
+**按进程放行**：自建代理、隧道这类进程的外连常被「可疑长连接」「新进程发起外连」规则误报，可按进程整体放行——写进配置 `whitelist.processes`（进程名或可执行文件完整路径，支持首尾 `*`），或启动时用命令行临时追加：
+
+```bash
+honeyguard run --allow-process xray --allow-process /usr/local/bin/frpc   # 按进程名 / 可执行文件路径，可重复
+honeyguard run --allow-pid 12345                                         # 按 pid：进程重启即失效；启动时刻校验，pid 被复用不会误放行
+honeyguard once --allow-process xray                                     # 只校验参数并查看将生效的条目
+```
+
+放行进程的出站连接**不做任何检查（含恶意 IP 黑名单）**，也不进入行为画像与挖矿检测；归属进程查不明的连接不因进程白名单放行。注意两点：放行等于对该进程「关掉眼睛」，它若被入侵后外连恶意 IP 不会再有告警，请只放行可信进程；命令行参数不随 systemd 保留（自动升级重启后回到单元文件里的 `ExecStart`），长期放行请写 `whitelist.processes`，或改单元文件的 `ExecStart=… run --allow-process xxx` 后 `systemctl daemon-reload`。
 
 也可以从源码构建：`cargo build --release`（CI 会在打 `v*` tag 时自动构建双架构产物并发 Release）。
 
