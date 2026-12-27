@@ -402,6 +402,9 @@ pub struct WhitelistCfg {
     pub users: Vec<String>,
     pub paths: Vec<String>,
     pub processes: Vec<String>,
+    /// 进程白名单规则文件（每行一个进程名/可执行文件路径，`#` 注释）：`honeyguard --allow-process`
+    /// 写入此处，守护进程启动时读取并跟随文件变化热加载。留空用默认 /etc/honeyguard/allow-processes。
+    pub process_file: Option<PathBuf>,
 }
 
 impl Config {

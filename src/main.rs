@@ -20,7 +20,8 @@ use std::time::Duration;
     name = "honeyguard",
     version,
     about = "轻量级 Linux VPS 入侵威胁检测与告警 Agent",
-    disable_help_subcommand = true
+    disable_help_subcommand = true,
+    arg_required_else_help = true
 )]
 struct Cli {
     /// 配置文件路径（默认 $HONEYGUARD_CONFIG > /etc/honeyguard/config.toml > ./config.toml）
@@ -31,12 +32,13 @@ struct Cli {
     #[arg(short, long, global = true, action = ArgAction::Count)]
     verbose: u8,
 
-    /// 额外放行本地进程：进程名或可执行文件完整路径，支持首尾 *（如 xray、/usr/local/bin/frpc），可重复。
-    /// 该进程的出站通信不做任何检查（含恶意 IP 黑名单），也不进入行为画像；等价于追加到 whitelist.processes
+    /// 把本地进程加入白名单规则文件并持久化（可重复；服务运行中也可随时执行，10 秒内自动生效）：
+    /// 进程名或可执行文件路径，支持首尾 *（如 xray、/usr/local/bin/frpc）。该进程的出站通信不做任何检查
+    /// （含恶意 IP 黑名单），也不进入行为画像。不带子命令时写入后即退出
     #[arg(long = "allow-process", global = true, value_name = "NAME|PATH")]
     allow_process: Vec<String>,
 
-    /// 按 pid 放行本地进程，可重复；放行范围同 --allow-process。
+    /// 按 pid 临时放行本地进程（仅本次运行有效），可重复；放行范围同 --allow-process。
     /// 进程重启后 pid 变化即失效；以启动时刻校验，pid 被复用不会误放行
     #[arg(
         long = "allow-pid",
@@ -47,7 +49,7 @@ struct Cli {
     allow_pid: Vec<u32>,
 
     #[command(subcommand)]
-    command: Command,
+    command: Option<Command>,
 }
 
 #[derive(Subcommand)]
@@ -97,23 +99,31 @@ enum Command {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     logging::init(cli.verbose)?;
+    // --allow-process 是「写入规则文件」的动作：无论是否带子命令，先落盘再继续
+    if !cli.allow_process.is_empty() {
+        persist_allow_process(&cli)?;
+    }
     match cli.command {
-        Command::Run => cmd_run(&cli).await,
-        Command::Once => cmd_once(&cli),
-        Command::TestAlert => cmd_test_alert(&cli).await,
-        Command::Baseline { .. } => cmd_baseline(&cli),
-        Command::Doctor => cmd_doctor(&cli).await,
-        Command::Bans => cmd_bans().await,
-        Command::Ban { ip, allow_private } => cmd_ban(ip, allow_private).await,
-        Command::Unban { ips, all } => cmd_unban(ips, all).await,
-        Command::Update { check } => {
+        None if cli.allow_process.is_empty() => Err(anyhow::anyhow!(
+            "缺少子命令：--help 查看用法；--allow-process <路径> 可添加进程白名单"
+        )),
+        None => Ok(()), // 只执行了 --allow-process
+        Some(Command::Run) => cmd_run(&cli).await,
+        Some(Command::Once) => cmd_once(&cli),
+        Some(Command::TestAlert) => cmd_test_alert(&cli).await,
+        Some(Command::Baseline { .. }) => cmd_baseline(&cli),
+        Some(Command::Doctor) => cmd_doctor(&cli).await,
+        Some(Command::Bans) => cmd_bans().await,
+        Some(Command::Ban { ip, allow_private }) => cmd_ban(ip, allow_private).await,
+        Some(Command::Unban { ips, all }) => cmd_unban(ips, all).await,
+        Some(Command::Update { check }) => {
             // update 不依赖完整配置可用：镜像设置尽力读取，配置坏了也能升级
             let mirror = load_config(&cli.config)
                 .ok()
                 .and_then(|cfg| cfg.server.update_mirror);
             honeyguard::update::run(check, mirror.as_deref()).await
         }
-        Command::Version => {
+        Some(Command::Version) => {
             println!(
                 "honeyguard {} ({} {})",
                 env!("CARGO_PKG_VERSION"),
@@ -123,6 +133,33 @@ async fn main() -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// `honeyguard --allow-process`：写入进程白名单规则文件，随时可执行；运行中的服务 10 秒内自动生效。
+/// 规则文件路径取配置 `whitelist.process_file`，配置不可用时退回默认路径——加白名单不该被
+/// 配置问题挡住（同 update 的处理）。
+fn persist_allow_process(cli: &Cli) -> Result<()> {
+    let file = load_config(&cli.config)
+        .ok()
+        .and_then(|cfg| cfg.whitelist.process_file)
+        .unwrap_or_else(|| PathBuf::from(honeyguard::whitelist::DEFAULT_PROCESS_FILE));
+    let persisted = honeyguard::whitelist::persist_processes(&file, &cli.allow_process)?;
+    if persisted.added.is_empty() {
+        println!("已在进程白名单规则文件中，未重复写入：{}", file.display());
+    } else {
+        println!(
+            "已写入进程白名单规则文件 {}（新增 {} 条）：",
+            file.display(),
+            persisted.added.len()
+        );
+        for entry in &persisted.added {
+            println!("  {entry}");
+        }
+        println!(
+            "放行进程的出站通信不做任何检查（含恶意 IP 黑名单）；运行中的 honeyguard 10 秒内自动生效。"
+        );
+    }
+    Ok(())
 }
 
 fn load_config(path: &Option<PathBuf>) -> Result<Config> {
@@ -141,16 +178,10 @@ fn load_config(path: &Option<PathBuf>) -> Result<Config> {
 async fn cmd_run(cli: &Cli) -> Result<()> {
     let cfg = load_config(&cli.config)?;
     let mut whitelist = Whitelist::from_cfg(&cfg.whitelist)?;
-    // 命令行追加的进程白名单（--allow-process / --allow-pid），与配置 whitelist.processes 同义；
-    // pid 在此快照启动时刻，进程不存在直接失败
-    whitelist.add_processes(&cli.allow_process)?;
+    // --allow-pid 仅当次运行有效：在此快照启动时刻，进程不存在直接失败
     whitelist.add_pids(&cli.allow_pid)?;
-    if !cli.allow_process.is_empty() || !cli.allow_pid.is_empty() {
-        tracing::info!(
-            processes = ?cli.allow_process,
-            pids = ?cli.allow_pid,
-            "已追加命令行进程白名单"
-        );
+    if !cli.allow_pid.is_empty() {
+        tracing::info!(pids = ?cli.allow_pid, "已追加命令行 pid 白名单（仅当次运行有效）");
     }
     let whitelist = Arc::new(whitelist);
     let store = match honeyguard::store::Store::open_default() {
@@ -319,6 +350,15 @@ async fn cmd_run(cli: &Cli) -> Result<()> {
             move |t| {
                 honeyguard::update::auto_run(interval_sec, mirror.clone(), n.clone(), st.clone(), t)
             },
+        )));
+    }
+    // 进程白名单规则文件热加载（honeyguard --allow-process 随时写入，PRD CFG-02 的进程白名单部分）
+    {
+        let (wl, token) = (whitelist.clone(), shutdown_token.clone());
+        detector_tasks.push(tokio::spawn(detectors::supervised(
+            "process_rules",
+            token,
+            move |t| Whitelist::watch_rules(wl.clone(), t),
         )));
     }
 
@@ -663,15 +703,20 @@ fn cmd_once(cli: &Cli) -> Result<()> {
         "  process         : enabled={} interval={}s cpu>={}% lasting={}s",
         d.process.enabled, d.process.interval_sec, d.process.cpu_threshold, d.process.duration_sec
     );
-    if !cli.allow_process.is_empty() || !cli.allow_pid.is_empty() {
-        // 与 run 同一口径校验并规整，打印的就是实际会生效的条目
-        let processes = cli
-            .allow_process
-            .iter()
-            .map(|p| honeyguard::whitelist::cli_process_entry(p))
-            .collect::<Result<Vec<_>>>()?;
+    // 进程白名单规则文件：honeyguard --allow-process 写入此处，守护进程热加载
+    let wl = Whitelist::from_cfg(&cfg.whitelist)?;
+    let entries = wl.file_processes();
+    println!(
+        "  进程白名单文件  : {}（{} 条）",
+        wl.process_file().display(),
+        entries.len()
+    );
+    for entry in &entries {
+        println!("      {entry}");
+    }
+    if !cli.allow_pid.is_empty() {
         println!(
-            "  额外放行进程    : 名/路径 {processes:?}，pid {:?}（run 生效；pid 存在性在 run 启动时校验）",
+            "  临时放行 pid    : {:?}（仅 run 生效，存在性在启动时校验）",
             cli.allow_pid
         );
     }

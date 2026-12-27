@@ -190,7 +190,7 @@
 
 **ALR-06 白名单**
 - 维度：来源/目的 IP（支持 CIDR）、SSH 用户、文件路径（glob）、进程名/路径（glob）。
-- 进程维度除配置 `whitelist.processes` 外，可由命令行追加：`--allow-process <名|路径>`（与配置同义）与 `--allow-pid <PID>`（按 pid，启动时快照启动时刻，pid 被复用不误放行，进程重启即失效）。
+- 进程维度除配置 `whitelist.processes` 外还有两个来源，语义一致：规则文件 `whitelist.process_file`（默认 `/etc/honeyguard/allow-processes`，每行一条、`#` 注释），由 `honeyguard --allow-process <名|路径>` 随时写入，守护进程每 10 秒跟随文件变化热加载；以及 `--allow-pid <PID>`（按 pid，仅当次运行有效：启动时快照启动时刻，pid 被复用不误放行，进程重启即失效）。
 - 命中白名单的事件不产生告警，但仍在本地事件日志中记录。
 - 进程白名单覆盖出站检测（含恶意 IP 黑名单与长连接规则）、行为画像与挖矿检测；归属进程查不明的连接不因进程白名单放行。
 
@@ -212,14 +212,15 @@
 | ID | 需求 | 优先级 |
 |---|---|---|
 | CFG-01 | `/etc/honeyguard/config.toml`，默认配置全量注释、开箱即用 | P0 |
-| CFG-02 | 配置热重载（SIGHUP + 文件监听，二选一即可） | P1 |
+| CFG-02 | 配置热重载（SIGHUP + 文件监听，二选一即可）。已实现子集：进程白名单规则文件 `whitelist.process_file` 每 10 秒跟随变化 | P1 |
 | CFG-03 | CLI 子命令（见下） | P0 |
 
 CLI 设计（clap）：
 
 ```
 honeyguard run           # 前台运行（调试用；生产由 systemd 以 honeyguard.service 拉起）
-honeyguard run --allow-process <名|路径> [--allow-pid <PID>]   # 追加放行本地进程（可重复）：其通信不做任何检查，见 ALR-06
+honeyguard --allow-process <名|路径>          # 写入进程白名单规则文件（可重复；服务运行中 10 秒内自动生效），见 ALR-06
+honeyguard run --allow-pid <PID>             # 临时按 pid 放行本地进程（仅本次运行有效），见 ALR-06
 honeyguard once          # 跑一轮全量检测立即退出（调试/验证用）
 honeyguard test-alert    # 向已配置的 Webhook 发送三级测试告警
 honeyguard baseline update [--force]   # 重建文件/端口基线（P1）
@@ -242,7 +243,7 @@ honeyguard version
 | DEP-04 | 干净卸载：`install.sh --uninstall`（停服务、删二进制/配置可选保留） | P0 |
 
 - install.sh 职责：识别架构 → 下载对应二进制（校验 sha256）→ 安装到 `/usr/local/bin/honeyguard` → 生成带注释的默认配置（不覆盖已存在配置）→ 安装 systemd unit（`Restart=always`，`After=network-online.target`）→ `systemctl enable --now honeyguard` → 提示 `test-alert` 验证。
-- 命名约定：二进制 `honeyguard`，systemd 服务 `honeyguard.service`，配置目录 `/etc/honeyguard/`，状态数据库 `/var/lib/honeyguard/state.db`。
+- 命名约定：二进制 `honeyguard`，systemd 服务 `honeyguard.service`，配置目录 `/etc/honeyguard/`，进程白名单规则文件 `/etc/honeyguard/allow-processes`（`honeyguard --allow-process` 维护），状态数据库 `/var/lib/honeyguard/state.db`。
 - 运行要求：root（需读 shadow、auth.log、/proc 全量）。
 - 兼容性矩阵（承诺支持）：Ubuntu 20.04 / 22.04 / 24.04（主要），Debian 11 / 12。其他发行版"尽力而为"不作承诺。
 

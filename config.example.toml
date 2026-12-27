@@ -146,5 +146,9 @@ spike_min = 40              # 并发激增告警的绝对下限
 ips = []          # CIDR，如 ["203.0.113.0/24"]
 users = []
 paths = []        # glob，如 ["/var/lib/*/tmp/*"]
-processes = []    # 进程名/路径 glob，如 ["xray", "/opt/frp/*"]：命中进程的出站通信（含恶意 IP 黑名单）、
-                  # 行为画像、挖矿检测均跳过；命令行 --allow-process / --allow-pid 可临时追加同类条目
+processes = []    # 写在配置里的进程名/路径 glob，如 ["xray", "/opt/frp/*"]
+# 进程白名单规则文件（每行一个进程名或可执行文件路径，# 注释）：随时可执行
+#   honeyguard --allow-process <路径>
+# 追加，运行中的服务 10 秒内自动生效；手工删行即取消放行。命中进程的出站通信（含恶意
+# IP 黑名单）、行为画像、挖矿检测均跳过。按 pid 临时放行用 honeyguard run --allow-pid <PID>
+process_file = "/etc/honeyguard/allow-processes"

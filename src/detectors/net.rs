@@ -525,8 +525,16 @@ mod tests {
 
     #[test]
     fn owner_whitelisted_by_name_or_path() {
-        let mut wl = Whitelist::default();
-        wl.add_processes(["xray", "/opt/frp/*"]).unwrap();
+        // 规则文件条目（honeyguard --allow-process 写入）与配置内联条目同等生效
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("allow-processes");
+        crate::whitelist::persist_processes(&file, &["xray".to_string()]).unwrap();
+        let wl = Whitelist::from_cfg(&crate::config::WhitelistCfg {
+            processes: vec!["/opt/frp/*".into()],
+            process_file: Some(file),
+            ..Default::default()
+        })
+        .unwrap();
         let owner = |comm: &str, exe: &str| (4242, comm.to_string(), exe.to_string());
         assert!(
             owner_whitelisted(&wl, Some(&owner("xray", "/usr/local/bin/xray-v2"))),
